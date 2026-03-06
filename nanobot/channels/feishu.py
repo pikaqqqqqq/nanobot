@@ -657,8 +657,43 @@ class FeishuChannel(BaseChannel):
             logger.error("Error sending Feishu {} message: {}", msg_type, e)
             return False
 
+    def _reply_message_sync(self, message_id: str, msg_type: str, content: str) -> bool:
+        """Reply to a specific message synchronously (used for topic-aware replies).
+
+        In Feishu topic groups, each topic is a thread rooted at a specific message.
+        By replying to the root message (root_id), the response appears within the
+        correct topic thread instead of the main chat.
+        """
+        from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
+        try:
+            request = ReplyMessageRequest.builder() \
+                .message_id(message_id) \
+                .request_body(
+                    ReplyMessageRequestBody.builder()
+                    .msg_type(msg_type)
+                    .content(content)
+                    .build()
+                ).build()
+            response = self._client.im.v1.message.reply(request)
+            if not response.success():
+                logger.error(
+                    "Failed to reply Feishu {} message: code={}, msg={}, log_id={}",
+                    msg_type, response.code, response.msg, response.get_log_id()
+                )
+                return False
+            logger.debug("Feishu {} reply sent to message {}", msg_type, message_id)
+            return True
+        except Exception as e:
+            logger.error("Error replying Feishu {} message: {}", msg_type, e)
+            return False
+
     async def send(self, msg: OutboundMessage) -> None:
-        """Send a message through Feishu, including media (images/files) if present."""
+        """Send a message through Feishu, including media (images/files) if present.
+
+        For topic groups (话题群), if the inbound message carried a ``root_id``
+        (the root message of the topic thread), all outbound parts are sent as
+        replies to that root message so they appear inside the correct topic.
+        """
         if not self._client:
             logger.warning("Feishu client not initialized")
             return
@@ -666,6 +701,23 @@ class FeishuChannel(BaseChannel):
         try:
             receive_id_type = "chat_id" if msg.chat_id.startswith("oc_") else "open_id"
             loop = asyncio.get_running_loop()
+
+            # Determine whether to reply within a topic thread.
+            # root_id is propagated via metadata when the inbound message
+            # originated from a topic group thread.
+            root_id = (msg.metadata or {}).get("root_id")
+
+            async def _send_or_reply(msg_type: str, content: str) -> bool:
+                """Send a new message or reply to the thread root."""
+                if root_id:
+                    return await loop.run_in_executor(
+                        None, self._reply_message_sync,
+                        root_id, msg_type, content,
+                    )
+                return await loop.run_in_executor(
+                    None, self._send_message_sync,
+                    receive_id_type, msg.chat_id, msg_type, content,
+                )
 
             for file_path in msg.media:
                 if not os.path.isfile(file_path):
@@ -675,27 +727,18 @@ class FeishuChannel(BaseChannel):
                 if ext in self._IMAGE_EXTS:
                     key = await loop.run_in_executor(None, self._upload_image_sync, file_path)
                     if key:
-                        await loop.run_in_executor(
-                            None, self._send_message_sync,
-                            receive_id_type, msg.chat_id, "image", json.dumps({"image_key": key}, ensure_ascii=False),
-                        )
+                        await _send_or_reply("image", json.dumps({"image_key": key}, ensure_ascii=False))
                 else:
                     key = await loop.run_in_executor(None, self._upload_file_sync, file_path)
                     if key:
                         media_type = "audio" if ext in self._AUDIO_EXTS else "file"
-                        await loop.run_in_executor(
-                            None, self._send_message_sync,
-                            receive_id_type, msg.chat_id, media_type, json.dumps({"file_key": key}, ensure_ascii=False),
-                        )
+                        await _send_or_reply(media_type, json.dumps({"file_key": key}, ensure_ascii=False))
 
             if msg.content and msg.content.strip():
                 elements = self._build_card_elements(msg.content)
                 for chunk in self._split_elements_by_table_limit(elements):
                     card = {"config": {"wide_screen_mode": True}, "elements": chunk}
-                    await loop.run_in_executor(
-                        None, self._send_message_sync,
-                        receive_id_type, msg.chat_id, "interactive", json.dumps(card, ensure_ascii=False),
-                    )
+                    await _send_or_reply("interactive", json.dumps(card, ensure_ascii=False))
 
         except Exception as e:
             logger.error("Error sending Feishu message: {}", e)
@@ -733,6 +776,11 @@ class FeishuChannel(BaseChannel):
             chat_id = message.chat_id
             chat_type = message.chat_type
             msg_type = message.message_type
+
+            # Extract root_id for topic group (话题群) awareness.
+            # In topic groups each topic is a thread rooted at a specific message.
+            # When a message belongs to a thread, the event carries a root_id field.
+            root_id = getattr(message, "root_id", None) or None
 
             # Add reaction
             await self._add_reaction(message_id, self.config.react_emoji)
@@ -786,16 +834,28 @@ class FeishuChannel(BaseChannel):
 
             # Forward to message bus
             reply_to = chat_id if chat_type == "group" else sender_id
+
+            metadata = {
+                "message_id": message_id,
+                "chat_type": chat_type,
+                "msg_type": msg_type,
+            }
+            if root_id:
+                metadata["root_id"] = root_id
+
+            # In topic groups, scope the session to the thread so that
+            # conversations in different topics maintain separate context.
+            session_key = None
+            if root_id and chat_type == "group":
+                session_key = f"feishu:{chat_id}:{root_id}"
+
             await self._handle_message(
                 sender_id=sender_id,
                 chat_id=reply_to,
                 content=content,
                 media=media_paths,
-                metadata={
-                    "message_id": message_id,
-                    "chat_type": chat_type,
-                    "msg_type": msg_type,
-                }
+                metadata=metadata,
+                session_key=session_key,
             )
 
         except Exception as e:
