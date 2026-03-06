@@ -47,6 +47,7 @@ class FeishuConfig(Base):
     react_emoji: str = (
         "THUMBSUP"  # Emoji type for message reactions (e.g. THUMBSUP, OK, DONE, SMILE)
     )
+    group_policy: Literal["mention", "open"] = "mention"  # Group message policy: "mention" requires @bot, "open" responds to all
 
 
 class DingTalkConfig(Base):

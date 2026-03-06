@@ -252,6 +252,73 @@ class FeishuChannel(BaseChannel):
         self._ws_thread: threading.Thread | None = None
         self._processed_message_ids: OrderedDict[str, None] = OrderedDict()  # Ordered dedup cache
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._bot_open_id: str | None = None  # Bot's open_id for mention detection
+        self._bot_name: str | None = None  # Bot's name for fallback mention detection
+
+    def _fetch_bot_info_sync(self) -> None:
+        """Fetch bot info from Feishu API to get bot's open_id and name.
+
+        Uses the /open-apis/bot/v3/info endpoint which returns the bot's
+        open_id, allowing reliable mention detection regardless of nickname
+        changes in group chats.
+        """
+        import lark_oapi as lark
+        try:
+            request = lark.BaseRequest()
+            request.http_method = lark.HttpMethod.GET
+            request.uri = "/open-apis/bot/v3/info"
+            request.token_types = {lark.AccessTokenType.TENANT}
+
+            response = self._client.request(request)
+            if response.success():
+                data = response.raw.json() if response.raw else {}
+                bot_info = data.get("bot", {})
+                self._bot_open_id = bot_info.get("open_id")
+                self._bot_name = bot_info.get("bot_name", "")
+                logger.info(
+                    "Feishu bot info: name={}, open_id={}",
+                    self._bot_name, self._bot_open_id,
+                )
+            else:
+                logger.warning(
+                    "Failed to fetch bot info: code={}, msg={}. "
+                    "Mention detection in groups may not work correctly.",
+                    response.code, response.msg,
+                )
+        except Exception as e:
+            logger.warning(
+                "Error fetching bot info: {}. "
+                "Mention detection in groups may not work correctly.", e,
+            )
+
+    async def _fetch_bot_info(self) -> None:
+        """Async wrapper for fetching bot info."""
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._fetch_bot_info_sync)
+
+    def _is_bot_mentioned(self, message: Any) -> bool:
+        """Check if the bot is mentioned in a Feishu message.
+
+        Uses the message's ``mentions`` array, matching by bot open_id for
+        reliability (immune to group-level nickname changes). Falls back to
+        bot name matching if open_id is not available.
+        """
+        mentions = message.mentions
+        if not mentions:
+            return False
+
+        for mention in mentions:
+            mention_id = mention.id  # UserId object
+            if mention_id:
+                # Primary: match by open_id (reliable, not affected by nickname)
+                if self._bot_open_id and mention_id.open_id == self._bot_open_id:
+                    return True
+
+            # Fallback: match by name (for backward compatibility)
+            if self._bot_name and mention.name == self._bot_name:
+                return True
+
+        return False
 
     async def start(self) -> None:
         """Start the Feishu bot with WebSocket long connection."""
@@ -315,6 +382,9 @@ class FeishuChannel(BaseChannel):
 
         self._ws_thread = threading.Thread(target=run_ws, daemon=True)
         self._ws_thread.start()
+
+        # Fetch bot info (open_id) for mention detection in groups
+        await self._fetch_bot_info()
 
         logger.info("Feishu bot started with WebSocket long connection")
         logger.info("No public IP required - using WebSocket to receive events")
@@ -733,6 +803,15 @@ class FeishuChannel(BaseChannel):
             chat_id = message.chat_id
             chat_type = message.chat_type
             msg_type = message.message_type
+
+            # Group policy: check if bot should respond
+            if chat_type == "group" and self.config.group_policy == "mention":
+                if not self._is_bot_mentioned(message):
+                    logger.debug(
+                        "Feishu message in group {} ignored (bot not mentioned)",
+                        chat_id,
+                    )
+                    return
 
             # Add reaction
             await self._add_reaction(message_id, self.config.react_emoji)
