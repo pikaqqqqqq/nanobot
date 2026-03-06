@@ -47,6 +47,8 @@ class FeishuConfig(Base):
     react_emoji: str = (
         "THUMBSUP"  # Emoji type for message reactions (e.g. THUMBSUP, OK, DONE, SMILE)
     )
+    group_policy: str = "mention_only"  # Group response policy: mention_only | all | allowlist
+    group_allowlist: list[str] = Field(default_factory=list)  # User open_id list for allowlist mode
 
 
 class DingTalkConfig(Base):

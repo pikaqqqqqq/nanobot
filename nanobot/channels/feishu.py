@@ -252,6 +252,54 @@ class FeishuChannel(BaseChannel):
         self._ws_thread: threading.Thread | None = None
         self._processed_message_ids: OrderedDict[str, None] = OrderedDict()  # Ordered dedup cache
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._bot_open_id: str | None = None  # Bot's own open_id, fetched at startup
+
+    def _fetch_bot_open_id(self) -> str | None:
+        """Fetch the bot's own open_id via the bot info API."""
+        try:
+            import lark_oapi as lark
+            from lark_oapi.api.bot.v3 import GetBotInfoRequest
+
+            request = GetBotInfoRequest.builder().build()
+            response = self._client.bot.v3.bot_info.get(request)
+            if response.success() and response.data and response.data.bot:
+                open_id = response.data.bot.open_id
+                logger.info("Fetched bot open_id: {}", open_id)
+                return open_id
+            else:
+                logger.warning(
+                    "Failed to fetch bot info: code={}, msg={}",
+                    response.code, response.msg
+                )
+        except Exception as e:
+            logger.warning("Error fetching bot info: {}", e)
+        return None
+
+    def _should_respond_in_group(self, mentions: list | None, sender_id: str) -> bool:
+        """Check if the bot should respond to a group message based on group_policy config.
+
+        Args:
+            mentions: List of MentionEvent from the message, or None.
+            sender_id: The sender's open_id.
+
+        Returns:
+            True if the bot should process this group message, False to skip.
+        """
+        policy = self.config.group_policy
+
+        if policy == "all":
+            return True
+
+        if policy == "allowlist":
+            return sender_id in self.config.group_allowlist
+
+        # Default: mention_only
+        if not mentions:
+            return False
+        for mention in mentions:
+            if mention.id and mention.id.open_id == self._bot_open_id:
+                return True
+        return False
 
     async def start(self) -> None:
         """Start the Feishu bot with WebSocket long connection."""
@@ -273,6 +321,15 @@ class FeishuChannel(BaseChannel):
             .app_secret(self.config.app_secret) \
             .log_level(lark.LogLevel.INFO) \
             .build()
+
+        # Fetch bot's own open_id for mention detection
+        self._bot_open_id = await asyncio.get_running_loop().run_in_executor(
+            None, self._fetch_bot_open_id
+        )
+        if not self._bot_open_id:
+            logger.warning(
+                "Could not fetch bot open_id; mention_only policy may not work correctly"
+            )
 
         # Create event handler (only register message receive, ignore other events)
         event_handler = lark.EventDispatcherHandler.builder(
@@ -733,6 +790,16 @@ class FeishuChannel(BaseChannel):
             chat_id = message.chat_id
             chat_type = message.chat_type
             msg_type = message.message_type
+
+            # Group response policy check (private chats always pass)
+            if chat_type == "group" and not self._should_respond_in_group(
+                message.mentions, sender_id
+            ):
+                logger.debug(
+                    "Skipping group message from {} (policy: {})",
+                    sender_id, self.config.group_policy,
+                )
+                return
 
             # Add reaction
             await self._add_reaction(message_id, self.config.react_emoji)
